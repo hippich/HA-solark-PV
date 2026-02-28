@@ -294,22 +294,33 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
         with self._lock:
             self._client.close()
 
+    def _reconnect(self) -> None:
+        """Close and re-establish the Modbus connection."""
+        try:
+            self._client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._client.connect()
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Reconnect to inverter failed")
+
     def _read_holding_registers(
         self, unit, address, count
     ) -> ReadHoldingRegistersResponse:
-        """Read holding registers."""
+        """Read holding registers.
 
-        """Catch and handle common exceptions by returning error.
-        Should not return NONE, and bubbles up ONLY unexpected exceptions."""
+        Catches common exceptions and returns a synthetic error response.
+        Should not return None — bubbles up only truly unexpected exceptions.
+        """
         with self._lock:
             result: ReadHoldingRegistersResponse
             try:
                 # pymodbus v3.8.3 seems to have changed to force keyword arguments.
                 if hasattr(pymodbus, "__version__") and (pyversion[0] == 2):
                     result = self._client.read_holding_registers(address, count, unit)
-
                 # pymodbus v3.10 changed keyword slave to device_id.
-                if (
+                elif (
                     hasattr(pymodbus, "__version__")
                     and (pyversion[0] == 3)
                     and (pyversion[1] < 10)
@@ -317,10 +328,10 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
                     result = self._client.read_holding_registers(
                         address, count=count, slave=unit
                     )
-
-                result = self._client.read_holding_registers(
-                    address, count=count, device_id=unit
-                )
+                else:
+                    result = self._client.read_holding_registers(
+                        address, count=count, device_id=unit
+                    )
 
                 if result.isError():
                     code = getattr(result, "exception_code", None)
@@ -342,6 +353,12 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
                 return self._get_exception_result(e)
             except ModbusException as e:
                 return self._get_exception_result(e)
+            except OSError as e:
+                _LOGGER.warning(
+                    "Connection error reading holding registers: %s. Attempting reconnect.", e
+                )
+                self._reconnect()
+                return self._get_exception_result(e)
 
     def _get_exception_result(self, exception) -> ReadHoldingRegistersResponse:
         if isinstance(exception, ModbusIOException):
@@ -360,6 +377,30 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
         result.error_message = ModbusException(err)
         return result
 
+    def _use_cached_or_empty(self) -> dict:
+        """Return cached data if fresh enough, otherwise an error placeholder."""
+        if (
+            self.last_successful_data
+            and self.last_successful_timestamp
+            and (
+                datetime.now() - self.last_successful_timestamp
+            ).total_seconds()
+            < self.MAX_DATA_AGE
+        ):
+            _LOGGER.warning(
+                "Using last known values (%.1f seconds old) due to communication error",
+                (datetime.now() - self.last_successful_timestamp).total_seconds(),
+            )
+            return self.last_successful_data
+
+        _LOGGER.error(
+            "No recent valid data available (last successful read: %s)",
+            self.last_successful_timestamp.strftime("%Y-%m-%d %H:%M:%S")
+            if self.last_successful_timestamp
+            else "never",
+        )
+        return {"faultmsg": "Communication lost with inverter"}
+
     async def _async_update_data(self) -> dict:
         """Read the data from the inverter and return it as a dictionary."""
         realtime_data = {}
@@ -373,32 +414,15 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
                 self.read_modbus_realtime_data
             )
             if not realtime_data:
-                # Check if we have last known values and they're not too old
-                if (
-                    self.last_successful_data
-                    and self.last_successful_timestamp
-                    and (
-                        datetime.now() - self.last_successful_timestamp
-                    ).total_seconds()
-                    < self.MAX_DATA_AGE
-                ):
-                    realtime_data = self.last_successful_data
-                    _LOGGER.warning(
-                        "Using last known values (%.1f seconds old) due to communication error",
-                        (
-                            datetime.now() - self.last_successful_timestamp
-                        ).total_seconds(),
-                    )
-                else:
-                    _LOGGER.error(
-                        "No recent valid data available (last successful read: %s)",
-                        self.last_successful_timestamp.strftime("%Y-%m-%d %H:%M:%S")
-                        if self.last_successful_timestamp
-                        else "never",
-                    )
-                    realtime_data = {"faultmsg": "Communication lost with inverter"}
-        finally:
-            return {**self.inverter_data, **realtime_data}
+                realtime_data = self._use_cached_or_empty()
+        except OSError as e:
+            _LOGGER.warning("Connection error during update: %s", e)
+            realtime_data = self._use_cached_or_empty()
+        except Exception:
+            _LOGGER.exception("Unexpected error fetching SolArk data")
+            realtime_data = self._use_cached_or_empty()
+
+        return {**self.inverter_data, **realtime_data}
 
     def read_modbus_inverter_data(self) -> dict:
         """Read the inverter data and return it as a dictionary."""
