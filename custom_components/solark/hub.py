@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import logging
 from struct import pack, unpack
 import threading
+import time
 from urllib.parse import urlparse
 
 import pymodbus
@@ -198,6 +199,14 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
     # Maximum age of last successful reading before considering it stale (in seconds)
     MAX_DATA_AGE = 300  # 5 minutes
 
+    # Retry configuration for transient Modbus errors
+    MAX_RETRIES = 3  # Number of retry attempts per register read
+    RETRY_BACKOFF_BASE = 0.5  # Base delay in seconds (0.5s, 1s, 2s)
+
+    # Consecutive failure thresholds for log-level escalation
+    FAILURE_WARN_THRESHOLD = 3  # After this many consecutive failures, log WARNING
+    FAILURE_ERROR_THRESHOLD = 6  # After this many consecutive failures, log ERROR
+
     def __init__(
         self, hass: HomeAssistant, name: str, hostname: str, scan_interval: Number
     ) -> None:
@@ -213,6 +222,9 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
         self.update_cnt = 0
         self.last_successful_data = {}
         self.last_successful_timestamp = None
+        self._consecutive_failures = 0
+        self._shutting_down = False
+        self._last_cache_log_timestamp = None
 
         # Break the entered hostnames into its component parts.
         parsed = urlparse(f"//{hostname}")
@@ -303,82 +315,124 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
         try:
             self._client.connect()
         except Exception:  # noqa: BLE001
-            _LOGGER.warning("Reconnect to inverter failed")
+            _LOGGER.debug("Reconnect to inverter failed")
 
     def _read_holding_registers(
         self, unit, address, count
     ) -> ReadHoldingRegistersResponse:
-        """Read holding registers.
+        """Read holding registers with automatic retry and exponential backoff.
 
-        Catches common exceptions and returns a synthetic error response.
-        Should not return None — bubbles up only truly unexpected exceptions.
+        Retries up to MAX_RETRIES times for transient errors (connection drops,
+        I/O errors, timeouts). Only logs at WARNING level after all retries are
+        exhausted. Individual retry attempts are logged at DEBUG level to avoid
+        spamming the log with transient issues.
         """
-        with self._lock:
-            result: ReadHoldingRegistersResponse
-            try:
-                # pymodbus v3.8.3 seems to have changed to force keyword arguments.
-                if hasattr(pymodbus, "__version__") and (pyversion[0] == 2):
-                    result = self._client.read_holding_registers(address, count, unit)
-                # pymodbus v3.10 changed keyword slave to device_id.
-                elif (
-                    hasattr(pymodbus, "__version__")
-                    and (pyversion[0] == 3)
-                    and (pyversion[1] < 10)
-                ):
-                    result = self._client.read_holding_registers(
-                        address, count=count, slave=unit
-                    )
-                else:
-                    result = self._client.read_holding_registers(
-                        address, count=count, device_id=unit
-                    )
+        last_error = None
+        last_error_msg = None
 
-                if result.isError():
-                    code = getattr(result, "exception_code", None)
-                    if code:
-                        err = MODBUS_EXCEPTIONS.get(
-                            code, f"Unknown Modbus exception: {code}"
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            with self._lock:
+                try:
+                    # pymodbus v3.8.3 seems to have changed to force keyword arguments.
+                    if hasattr(pymodbus, "__version__") and (pyversion[0] == 2):
+                        result = self._client.read_holding_registers(
+                            address, count, unit
+                        )
+                    # pymodbus v3.10 changed keyword slave to device_id.
+                    elif (
+                        hasattr(pymodbus, "__version__")
+                        and (pyversion[0] == 3)
+                        and (pyversion[1] < 10)
+                    ):
+                        result = self._client.read_holding_registers(
+                            address, count=count, slave=unit
                         )
                     else:
-                        err = str(result)
+                        result = self._client.read_holding_registers(
+                            address, count=count, device_id=unit
+                        )
 
-                    _LOGGER.warning("Reading holding registers Modbus error: %s", err)
-                else:
-                    # Success
-                    return result
+                    if result.isError():
+                        code = getattr(result, "exception_code", None)
+                        if code:
+                            last_error_msg = MODBUS_EXCEPTIONS.get(
+                                code, f"Unknown Modbus exception: {code}"
+                            )
+                        else:
+                            last_error_msg = str(result)
+                        last_error = None
+                        # Modbus-level errors (e.g. illegal address) are not
+                        # transient — don't retry them.
+                        if code and code not in (0x04, 0x06, 0x0B, 0x0C):
+                            break
+                    else:
+                        # Success
+                        return result
 
-            except ModbusIOException as e:
-                return self._get_exception_result(e)
-            except ConnectionException as e:
-                return self._get_exception_result(e)
-            except ModbusException as e:
-                return self._get_exception_result(e)
-            except OSError as e:
-                _LOGGER.warning(
-                    "Connection error reading holding registers: %s. Attempting reconnect.", e
+                except (ModbusIOException, ConnectionException, ModbusException) as e:
+                    last_error = e
+                    last_error_msg = self._format_exception_message(e)
+                except OSError as e:
+                    last_error = e
+                    last_error_msg = f"Connection OS error: {e}"
+
+            # If we get here, the attempt failed. Log at DEBUG and backoff before retry.
+            if attempt < self.MAX_RETRIES:
+                backoff = self.RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+                _LOGGER.debug(
+                    "Modbus read registers %d-%d attempt %d/%d failed: %s. "
+                    "Retrying in %.1fs",
+                    address,
+                    address + count - 1,
+                    attempt,
+                    self.MAX_RETRIES,
+                    last_error_msg,
+                    backoff,
                 )
-                self._reconnect()
-                return self._get_exception_result(e)
+                time.sleep(backoff)
+                # Reconnect before retrying on connection-type errors
+                if isinstance(
+                    last_error, (ConnectionException, OSError)
+                ):
+                    self._reconnect()
 
-    def _get_exception_result(self, exception) -> ReadHoldingRegistersResponse:
+        # All retries exhausted — log at WARNING (not ERROR; the caller decides
+        # whether this is fatal based on how many consecutive update cycles fail).
+        _LOGGER.warning(
+            "Modbus read registers %d-%d failed after %d attempts: %s",
+            address,
+            address + count - 1,
+            self.MAX_RETRIES,
+            last_error_msg,
+        )
+        return self._make_error_result(last_error_msg)
+
+    @staticmethod
+    def _format_exception_message(exception) -> str:
+        """Format a Modbus exception into a concise message string."""
         if isinstance(exception, ModbusIOException):
-            err = f"Reading holding registers I/O error: {exception}"
-        elif isinstance(exception, ConnectionException):
-            err = f"Reading holding registers connection error: {exception}"
-        elif isinstance(exception, ModbusException):
-            err = f"Reading holding registers Modbus exception: {exception}"
-        else:
-            err = f"Unexpected error reading holding registers: {exception}"
+            return f"I/O error: {exception}"
+        if isinstance(exception, ConnectionException):
+            return f"Connection error: {exception}"
+        if isinstance(exception, ModbusException):
+            return f"Modbus exception: {exception}"
+        return f"Unexpected error: {exception}"
 
-        _LOGGER.warning("Reading holding registers error: %s", err)
-
+    @staticmethod
+    def _make_error_result(error_msg) -> ReadHoldingRegistersResponse:
+        """Create a synthetic error ReadHoldingRegistersResponse."""
         result = ReadHoldingRegistersResponse(0)
         result.isError = lambda: True
-        result.error_message = ModbusException(err)
+        result.error_message = ModbusException(error_msg)
         return result
 
     def _use_cached_or_empty(self) -> dict:
-        """Return cached data if fresh enough, otherwise an error placeholder."""
+        """Return cached data if fresh enough, otherwise an error placeholder.
+
+        Log messages are throttled: the "using cached values" message is only
+        emitted once per 60 seconds to avoid flooding the log during extended
+        outages. The severity escalates based on consecutive failure count.
+        """
         if (
             self.last_successful_data
             and self.last_successful_timestamp
@@ -387,10 +441,33 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
             ).total_seconds()
             < self.MAX_DATA_AGE
         ):
-            _LOGGER.warning(
-                "Using last known values (%.1f seconds old) due to communication error",
-                (datetime.now() - self.last_successful_timestamp).total_seconds(),
-            )
+            age = (datetime.now() - self.last_successful_timestamp).total_seconds()
+            now = datetime.now()
+            # Throttle: only log this message at most once per 60 seconds
+            if (
+                self._last_cache_log_timestamp is None
+                or (now - self._last_cache_log_timestamp).total_seconds() >= 60
+            ):
+                self._last_cache_log_timestamp = now
+                if self._consecutive_failures >= self.FAILURE_ERROR_THRESHOLD:
+                    _LOGGER.error(
+                        "Using cached values (%.0fs old) — %d consecutive "
+                        "update failures",
+                        age,
+                        self._consecutive_failures,
+                    )
+                elif self._consecutive_failures >= self.FAILURE_WARN_THRESHOLD:
+                    _LOGGER.warning(
+                        "Using cached values (%.0fs old) — %d consecutive "
+                        "update failures",
+                        age,
+                        self._consecutive_failures,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Using cached values (%.0fs old) due to transient error",
+                        age,
+                    )
             return self.last_successful_data
 
         _LOGGER.error(
@@ -402,7 +479,14 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
         return {"faultmsg": "Communication lost with inverter"}
 
     async def _async_update_data(self) -> dict:
-        """Read the data from the inverter and return it as a dictionary."""
+        """Read the data from the inverter and return it as a dictionary.
+
+        Handles transient errors gracefully:
+        - RuntimeError from executor shutdown is silently handled (HA is stopping).
+        - Connection errors are counted; log severity escalates with consecutive
+          failures (DEBUG -> WARNING -> ERROR).
+        - Successful reads reset the consecutive failure counter.
+        """
         realtime_data = {}
         try:
             if not self.inverter_data:  # Inverter serial number is only fetched once
@@ -413,13 +497,55 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
             realtime_data = await self.hass.async_add_executor_job(
                 self.read_modbus_realtime_data
             )
-            if not realtime_data:
+            if realtime_data:
+                # Success — reset failure tracking
+                if self._consecutive_failures > 0:
+                    _LOGGER.info(
+                        "SolArk communication restored after %d failed update(s)",
+                        self._consecutive_failures,
+                    )
+                self._consecutive_failures = 0
+                self._last_cache_log_timestamp = None
+            else:
+                self._consecutive_failures += 1
                 realtime_data = self._use_cached_or_empty()
+        except RuntimeError as e:
+            # "Executor shutdown has been called" — HA is shutting down.
+            # This is expected and not worth an error log.
+            if "shutdown" in str(e).lower() or "closed" in str(e).lower():
+                _LOGGER.debug(
+                    "SolArk update skipped — Home Assistant is shutting down"
+                )
+                self._shutting_down = True
+                return {**self.inverter_data, **(self.last_successful_data or {})}
+            # Genuine RuntimeError — treat like unexpected
+            self._consecutive_failures += 1
+            _LOGGER.warning("Runtime error during SolArk update: %s", e)
+            realtime_data = self._use_cached_or_empty()
         except OSError as e:
-            _LOGGER.warning("Connection error during update: %s", e)
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.FAILURE_WARN_THRESHOLD:
+                _LOGGER.warning(
+                    "Connection error during update (%d consecutive failures): %s",
+                    self._consecutive_failures,
+                    e,
+                )
+            else:
+                _LOGGER.debug("Transient connection error during update: %s", e)
             realtime_data = self._use_cached_or_empty()
         except Exception:
-            _LOGGER.exception("Unexpected error fetching SolArk data")
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.FAILURE_WARN_THRESHOLD:
+                _LOGGER.exception(
+                    "Unexpected error fetching SolArk data (%d consecutive failures)",
+                    self._consecutive_failures,
+                )
+            else:
+                _LOGGER.debug(
+                    "Transient error fetching SolArk data (attempt %d)",
+                    self._consecutive_failures,
+                    exc_info=True,
+                )
             realtime_data = self._use_cached_or_empty()
 
         return {**self.inverter_data, **realtime_data}
@@ -431,7 +557,7 @@ class SolArkModbusHub(DataUpdateCoordinator[dict]):
         )
 
         if inverter_data.isError():
-            _LOGGER.error("Reading inverter data failed!")
+            # Already logged with context by _read_holding_registers
             return {}
 
         data = {}
